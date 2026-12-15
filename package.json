@@ -1,0 +1,40 @@
+{
+  "name": "@local/dsh-tui-workspace-panels",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "Read-only Files and Git Changes side panels for dsh-tui",
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.mjs",
+    "backend.mjs",
+    "request-state.mjs",
+    "dsh-plugin.json",
+    "cordis.patch.yml",
+    "locale",
+    "README.md",
+    "icon.svg",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wangzz719/dsh-tui-workspace-panels.git"
+  },
+  "homepage": "https://github.com/wangzz719/dsh-tui-workspace-panels#readme",
+  "bugs": {
+    "url": "https://github.com/wangzz719/dsh-tui-workspace-panels/issues"
+  }
+}

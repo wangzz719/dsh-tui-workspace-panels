@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-tui-workspace-panels
+      name: '@local/dsh-tui-workspace-panels'
+      config:
+        rootPath: ''

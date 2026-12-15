@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Workspace panels",
+    "description": "Read-only Files and Changes panels. Browse folders, preview text, open files explicitly, and inspect working, staged or commit diffs. Uses the configured root or current workspace; g changes the project for the current session. Requires dsh-tui panel API 1."
+  }
+}

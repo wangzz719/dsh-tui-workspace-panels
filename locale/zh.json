@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "文件与 Git 变更侧栏",
+    "description": "只读 Files/Changes 面板：目录浏览、文本预览、显式系统打开，以及工作区/暂存/指定提交的 diff。使用配置根目录或当前工作区，g 可在当前会话切换目录。需要 dsh-tui Panel API 1；敏感路径和符号链接不展开。"
+  }
+}

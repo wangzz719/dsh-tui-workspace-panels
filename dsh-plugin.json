@@ -1,0 +1,21 @@
+{
+  "$schema": "urn:dsh:plugin-manifest:0.15",
+  "manifestVersion": "0.15",
+  "id": "dsh-tui-workspace-panels",
+  "name": "Workspace panels",
+  "version": "0.1.1",
+  "facets": {
+    "host": {
+      "entry": "./index.mjs",
+      "apiVersion": "v1alpha1"
+    }
+  },
+  "requires": {
+    "contracts": []
+  },
+  "permissions": [],
+  "contributes": {
+    "commands": []
+  },
+  "subscriptions": []
+}
