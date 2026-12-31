@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { TextDecoder } from 'node:util';
-import { devNull } from 'node:os';
+import { devNull, homedir } from 'node:os';
 
 const execFileAsync = promisify(execFile);
 const MAX_LIMIT = 16 * 1024 * 1024;
@@ -196,6 +196,60 @@ const GIT_PREFIX = [
 ];
 const DIFF_FLAGS = ['--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--no-color', '--relative'];
 
+// The installed manual is a single-file UI preview, never a navigable reader root.
+const profile = process.env.DSH_PROFILE_DIR || path.join(process.env.DSH_HOME || path.join(homedir(), '.dsh'), 'profiles', 'dsh-tui');
+const guideDir = path.resolve(profile, 'node_modules/@deepseek-harness-tui/dsh-tui/guide/dsh-tui-guide');
+
+export function isTuiGuide(absolute) {
+  const name = path.basename(absolute);
+  return absolute === path.join(guideDir, name) && /^[a-z0-9_-]+(?:\.en)?\.md$/i.test(name) && !blockedPath(name);
+}
+
+export async function readTuiGuide(absolute) {
+  if (!isTuiGuide(absolute)) throw new Error('Not an installed TUI guide');
+  async function check() {
+    if (await realpath(absolute) !== absolute) throw new Error('Symbolic links are not allowed');
+  }
+  await check();
+  return readPreview(absolute, path.basename(absolute), 131072, check);
+}
+
+async function readPreview(target, relative, maxBytes, check) {
+  let handle;
+  try {
+    handle = await openFile(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error('Preview path is not a regular file');
+    await check();
+    const current = await lstat(target);
+    if (current.dev !== info.dev || current.ino !== info.ino) throw new Error('File changed during preview');
+    const bytes = Buffer.alloc(maxBytes + 1);
+    let count = 0;
+    while (count < bytes.length) {
+      const result = await handle.read(bytes, count, bytes.length - count, count);
+      if (!result.bytesRead) break;
+      count += result.bytesRead;
+    }
+    await check();
+    const truncated = count > maxBytes || info.size > maxBytes;
+    const sample = bytes.subarray(0, count);
+    let controls = 0;
+    for (const byte of sample) {
+      if ((byte < 32 && ![9, 10, 13, 27].includes(byte)) || byte === 127) controls += 1;
+    }
+    let binary = sample.includes(0) || (sample.length > 0 && controls / sample.length > 0.3);
+    let text = '';
+    if (!binary) {
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, Math.min(count, maxBytes)), { stream: truncated });
+      } catch { binary = true; }
+    }
+    return { path: target, relative, text: binary ? '' : sanitizeDisplay(text), size: info.size, truncated, binary };
+  } catch (error) {
+    throw new Error(`Cannot preview ${sanitizeDisplay(relative)}: ${sanitizeDisplay(error.message)}`, { cause: error });
+  } finally { await handle?.close(); }
+}
+
 /** Synchronous factory, asynchronous operations. The supplied repository is never modified. */
 export function createReader({ root, maxEntries = 300, maxBytes = 131072, maxDiffBytes = 262144, gitRunner } = {}) {
   const base = canonicalRoot(root);
@@ -305,39 +359,7 @@ export function createReader({ root, maxEntries = 300, maxBytes = 131072, maxDif
   async function read(relative) {
     pathParts(relative, false);
     const target = await safePath(base, relative);
-    let handle;
-    try {
-      handle = await openFile(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const info = await handle.stat();
-      if (!info.isFile()) throw new Error('Preview path is not a regular file');
-      await safePath(base, relative);
-      const current = await lstat(target);
-      if (current.dev !== info.dev || current.ino !== info.ino) throw new Error('File changed during preview');
-      const bytes = Buffer.alloc(maxBytes + 1);
-      let count = 0;
-      while (count < bytes.length) {
-        const result = await handle.read(bytes, count, bytes.length - count, count);
-        if (!result.bytesRead) break;
-        count += result.bytesRead;
-      }
-      await safePath(base, relative);
-      const truncated = count > maxBytes || info.size > maxBytes;
-      const sample = bytes.subarray(0, count);
-      let controls = 0;
-      for (const byte of sample) {
-        if ((byte < 32 && ![9, 10, 13, 27].includes(byte)) || byte === 127) controls += 1;
-      }
-      let binary = sample.includes(0) || (sample.length > 0 && controls / sample.length > 0.3);
-      let text = '';
-      if (!binary) {
-        try {
-          text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, Math.min(count, maxBytes)), { stream: truncated });
-        } catch { binary = true; }
-      }
-      return { path: target, relative: relativeTo(base, target), text: binary ? '' : sanitizeDisplay(text), size: info.size, truncated, binary };
-    } catch (error) {
-      throw new Error(`Cannot preview ${sanitizeDisplay(relative)}: ${sanitizeDisplay(error.message)}`, { cause: error });
-    } finally { await handle?.close(); }
+    return readPreview(target, relativeTo(base, target), maxBytes, () => safePath(base, relative));
   }
 
   async function allowedEntry(entry) {
