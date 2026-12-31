@@ -34,6 +34,10 @@ try {
   assert.deepEqual(files.map(read), originals);
   patch('apply');
   assert.match(read(panels), /onFileLink: typeof d\.onFileLink/);
+  if (process.env.DSH_INSTALL_DIR) {
+    execFileSync(process.execPath, [fileURLToPath(new URL('./verify-clicks.mjs', import.meta.url)), tui, join(owned, 'lib/bundle')], { timeout: 20000 });
+    console.log('PASS: Ink mouse clicks with the sidebar open and closed.');
+  }
 
   // Use the actual formatter and dependencies, substituting only the verified patched module.
   process.env.TERM = 'xterm-kitty';
@@ -112,7 +116,7 @@ try {
   app.setRoot('a', join(cwd, 'docs'));
   check(href('[x](README.md)'), 'file-actions');
   assert.equal(app.snapshot('a', cwd).target, undefined);
-  console.log('PASS: patch round trip, Markdown → Chat callbacks → Files navigation/read, line anchors, session isolation and menu fallback. No screen rendering.');
+  console.log('PASS: patch round trip, Markdown → Chat callbacks → Files navigation/read, line anchors, session isolation and menu fallback.');
 } finally {
   assert.equal(realpathSync(owned), owned);
   assert.equal(dirname(owned), base);

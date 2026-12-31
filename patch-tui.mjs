@@ -59,6 +59,10 @@ const patches = [
       ['      openFileActions(classification.path);',
        String.raw`      const line = /^file:/i.test(url) ? Number(/#L(\d+)(?:-L?\d+)?$/i.exec(url)?.[1]) : void 0;
       openFileActions(classification.path, void 0, line);`],
+      // Ink checks the nearest onClick owner, not the non-clickable message row.
+      ['        onClick: split ? onActivateChat : void 0,',
+       `        preferHyperlinks: split,
+        onClick: split ? onActivateChat : void 0,`],
     ],
   },
   {

@@ -52,7 +52,7 @@ node verify-backend.mjs
 node verify-requests.mjs
 ```
 
-With Node 24 and the `TUI` path above, run `node verify-links.mjs "$TUI"` to check the patch, rollback, formatter, click callbacks and file reads on temporary copies. This does not exercise mouse input or screen rendering.
+With Node 24 and the `TUI` path above, run `node verify-links.mjs "$TUI"` to check the patch, rollback, formatter, click callbacks and file reads on temporary copies. Inside DSH (`DSH_INSTALL_DIR` set), this also sends synthetic mouse events through the host Ink renderer with the sidebar open and closed. Run `node verify-clicks.mjs "$TUI"` separately to test the installed version. Neither check launches a browser or verifies physical mouse input.
 
 The standalone checks use owned temporary files and injected Git outputs. Optional real-repository verification is read-only:
 
