@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { createReader, sanitizeDisplay } from './backend.mjs';
+import { blockedPath, createReader, isTuiGuide, readTuiGuide, sanitizeDisplay } from './backend.mjs';
 import { createRequestLane, listNotice } from './request-state.mjs';
 
 export const name = 'dsh-tui-workspace-panels';
@@ -23,16 +23,38 @@ export function createApplication(config = {}) {
     return readers.get(root);
   }
   function snapshot(id, cwd) {
-    if (!sessions.has(id)) {
-      if (sessions.size >= 64) sessions.delete(sessions.keys().next().value);
-      sessions.set(id, Object.freeze({ root: defaultRoot || cwd || process.cwd(), version: 0 }));
+    const previous = sessions.get(id);
+    if (!previous || (previous.followCwd && cwd && previous.root !== cwd)) {
+      if (!previous && sessions.size >= 64) sessions.delete(sessions.keys().next().value);
+      sessions.set(id, Object.freeze({ root: defaultRoot || cwd || process.cwd(), followCwd: !defaultRoot, version: 0 }));
     }
     return sessions.get(id);
   }
   function setRoot(id, root) {
     const canonical = reader(root).root;
-    const prior = snapshot(id, root);
+    const prior = snapshot(id);
     sessions.set(id, Object.freeze({ root: canonical, version: prior.version + 1 }));
+    for (const listener of listeners) listener();
+  }
+  // Optional, synchronous handoff from a user click in the patched Chat host.
+  // Never switch roots for a link. Guide previews have no directory or tool access.
+  function onFileLink({ sessionId, cwd, absolute, line }) {
+    if (!sessionId || !cwd || typeof absolute !== 'string' || !path.isAbsolute(absolute)) return false;
+    const state = snapshot(sessionId, cwd);
+    const guide = isTuiGuide(absolute);
+    const relative = guide ? path.basename(absolute) : path.relative(state.root, absolute).split(path.sep).join('/');
+    if (!relative || blockedPath(relative) || /[\x00-\x1f\x7f]/.test(relative)) return false;
+    if (/\.(?:pdf|docx?|pptx?|xlsx?|zip|gz|tar|png|jpe?g|gif|webp|ico|mp[34]|mov|wav)$/i.test(relative)) return false;
+    const target = { relative, line: Number.isSafeInteger(line) && line > 0 ? line : undefined };
+    if (guide) target.guide = absolute;
+    sessions.set(sessionId, Object.freeze({ ...state, target, version: state.version + 1 }));
+    for (const listener of listeners) listener();
+    return true;
+  }
+  function acknowledge(id, target) {
+    const state = sessions.get(id);
+    if (!target || state?.target !== target) return;
+    sessions.set(id, Object.freeze({ ...state, target: undefined }));
     for (const listener of listeners) listener();
   }
   function subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); }
@@ -45,19 +67,29 @@ export function createApplication(config = {}) {
     if (action === 'commits') return r.commits(20);
     throw new Error('Unsupported read operation');
   }
-  return { defaultRoot, reader, snapshot, setRoot, subscribe, execute };
+  return { defaultRoot, reader, snapshot, setRoot, onFileLink, acknowledge, subscribe, execute };
 }
 
 function componentFor(app, kind) {
-  return function WorkspacePanel({ React, ui, host, width, height }) {
-    const h = React.createElement;
+  return function WorkspacePanel(props) {
+    const { React, host } = props;
     const snap = host.snapshot();
     const sessionId = snap.sessionId || 'no-session';
+    const state = React.useSyncExternalStore(app.subscribe, () => app.snapshot(sessionId, snap.cwd), () => app.snapshot(sessionId, snap.cwd));
+    // Remount Files on each click (even the same link); leave Changes alone.
+    return React.createElement(PanelBody, {
+      ...props, snap, sessionId, root: state.root, target: kind === 'files' ? state.target : undefined,
+      key: JSON.stringify([sessionId, state.root, kind === 'files' ? state.version : null]),
+    });
+  };
+  function PanelBody({ React, ui, host, width, height, snap, sessionId, root, target }) {
+    const h = React.createElement;
     const lang = snap.lang === 'en' ? 'en' : 'zh';
     const tr = (zh, en) => lang === 'en' ? en : zh;
-    const rootState = React.useSyncExternalStore(app.subscribe, () => app.snapshot(sessionId, snap.cwd), () => app.snapshot(sessionId, snap.cwd));
-    const root = rootState.root;
-    const [dir, setDir] = React.useState('');
+    const [link] = React.useState(target);
+    const parent = link && path.posix.dirname(link.relative);
+    const [dir, setDir] = React.useState(link?.guide ? null : parent && parent !== '.' ? parent : '');
+    const guide = dir === null;
     const [mode, setMode] = React.useState('working');
     const [ref, setRef] = React.useState('HEAD');
     const [reload, setReload] = React.useState(0);
@@ -81,45 +113,64 @@ function componentFor(app, kind) {
     const lanes = React.useRef({ list: createRequestLane(), preview: createRequestLane(), history: createRequestLane() });
     const scope = JSON.stringify([root, kind, dir, mode, ref, reload]);
     const scopeRef = React.useRef(scope); scopeRef.current = scope;
+    const initialScope = React.useRef(scope);
     const activeItems = itemsScope === scope ? items : [];
     const busy = React.useRef(false);
-    const listRows = Math.max(2, Math.min(7, Math.floor((height - 6) / 3)));
-    const textRows = Math.max(1, height - listRows - 7);
-    const selectedItem = activeItems[clamp(selected, 0, activeItems.length - 1)];
+    const listRows = guide ? 0 : Math.max(2, Math.min(7, Math.floor((height - 6) / 3)));
+    const textRows = Math.max(1, guide ? height - (error ? 5 : 4) : height - listRows - 7);
+    const selectedItem = activeItems[selected];
     const currentPreview = preview?.scope === scope ? preview : null;
     const textLines = (currentPreview?.text || '').replaceAll('\t', '  ').split('\n');
-
-    React.useEffect(() => {
-      setDir(''); setItems([]); setPreview(null); setSelected(0); setError(''); setOffset(0); setCommitList(null);
-      lanes.current.preview.cancel(); lanes.current.history.cancel(); setPreviewLoading(false); setHistoryLoading(false);
-    }, [root]);
 
     React.useEffect(() => {
       const token = lanes.current.list.begin(scope);
       lanes.current.preview.cancel(); lanes.current.history.cancel();
       setListLoading(true); setPreviewLoading(false); setHistoryLoading(false);
       setItems([]); setItemsScope(''); setNotice(''); setCommitList(null);
-      setError(''); setPreview(null); setSelected(0); setOffset(0);
+      setError(''); setPreview(null); setSelected(0); setOffset(0); setFocus('list');
+      if (scope !== initialScope.current) initialScope.current = null;
+      const linked = guide || initialScope.current ? link : null;
+      if (linked) app.acknowledge(sessionId, linked);
+      if (guide) {
+        lanes.current.list.cancel(); setListLoading(false); setFocus('text');
+        void loadPreview(linked, true, linked.line);
+        return () => lanes.current.preview.cancel();
+      }
+      const reading = linked && loadPreview(linked, true, linked.line);
       app.execute(kind === 'files' ? 'list' : 'changes', kind === 'files' ? { path: dir } : { mode, ref }, root)
-        .then(result => {
+        .then(async result => {
+          const verified = await reading;
           if (!lanes.current.list.accepts(token, scopeRef.current)) return;
-          setItems(result.entries); setItemsScope(scope); setNotice(listNotice(result, lang === 'en'));
+          let entries = result.entries;
+          if (linked) {
+            const index = entries.findIndex(item => item.relative === linked.relative);
+            // Pin a verified file omitted by the listing cap. Never select a different file on error.
+            if (index < 0 && verified) entries = [linked, ...entries];
+            else setSelected(index);
+          }
+          setItems(entries); setItemsScope(scope); setNotice(listNotice(result, lang === 'en'));
         })
         .catch(e => { if (lanes.current.list.accepts(token, scopeRef.current)) { setItems([]); setError(sanitizeDisplay(e.message)); } })
         .finally(() => { if (lanes.current.list.finish(token, scopeRef.current)) setListLoading(false); });
       return () => { lanes.current.list.cancel(); lanes.current.preview.cancel(); lanes.current.history.cancel(); };
     }, [root, dir, mode, ref, reload]);
 
-    async function inspect(item, nextFocus = true) {
+    function inspect(item, nextFocus = true) {
       if (!item || listLoading || itemsScope !== scope || scopeRef.current !== scope) return;
       if (kind === 'files' && item.directory) { setDir(item.relative); setFocus('list'); return; }
+      return loadPreview(item, nextFocus);
+    }
+    async function loadPreview(item, nextFocus, line) {
       const token = lanes.current.preview.begin(scope);
       setPreviewLoading(true); setError(''); setPreview(null); setOffset(0);
       try {
-        const value = await app.execute(kind === 'files' ? 'read' : 'diff', { path: item.relative, mode, ref }, root);
+        const value = guide ? await readTuiGuide(item.guide)
+          : await app.execute(kind === 'files' ? 'read' : 'diff', { path: item.relative, mode, ref }, root);
         if (!lanes.current.preview.accepts(token, scopeRef.current)) return;
-        setPreview({ ...value, scope });
+        setPreview({ ...value, scope, line });
+        if (line > 1) setOffset(clamp(line - 1, 0, value.text.split('\n').length - textRows));
         if (nextFocus) setFocus('text');
+        return true;
       } catch (e) { if (lanes.current.preview.accepts(token, scopeRef.current)) setError(sanitizeDisplay(e.message)); }
       finally { if (lanes.current.preview.finish(token, scopeRef.current)) setPreviewLoading(false); }
     }
@@ -178,6 +229,11 @@ function componentFor(app, kind) {
         else { lanes.current.preview.cancel(); setPreviewLoading(false); setPreview(null); setOffset(0); setSelected(v => clamp(v + delta * step, 0, activeItems.length - 1)); }
         return;
       }
+      if (guide) {
+        if (input === 'b' || input === 'p') { event.preventDefault(); setDir(''); }
+        if (input === 'r') { event.preventDefault(); setReload(v => v + 1); }
+        return;
+      }
       if (key.return_) { event.preventDefault(); void inspect(selectedItem); return; }
       if (input === 'p') { event.preventDefault(); if (focus === 'text') setFocus('list'); else if (currentPreview) setFocus('text'); else void inspect(selectedItem); return; }
       if (input === 'r') { event.preventDefault(); setReload(v => v + 1); return; }
@@ -192,7 +248,10 @@ function componentFor(app, kind) {
     const line = (text, options = {}) => h(ui.Text, { key: options.key || text, wrap: 'truncate-end', ...options }, sanitizeDisplay(text));
     const row = (text, options = {}, onClick) => h(ui.Box, { key: options.key || text, height: 1, onClick }, line(text, options));
     if (height < 10) return h(ui.Box, { flexDirection: 'column', width, height }, row(tr('面板过矮，请增加终端高度', 'Increase terminal height'), { color: 'subtle' }));
-    const children = [row(`${kind === 'files' ? tr('文件', 'Files') : tr('变更', 'Changes')} · ${path.basename(root)}`, { bold: true, color: 'ide', key: 'head' }, () => host.focus()), row(root, { dimColor: true, key: 'root' }, () => beginEdit('root'))];
+    const children = guide ? [
+      row(tr('TUI 手册 · 只读', 'TUI guide · Read only'), { bold: true, color: 'ide', key: 'head' }),
+      row(tr('‹ 返回项目文件', '‹ Back to project files'), { color: 'ide', key: 'back' }, () => setDir('')),
+    ] : [row(`${kind === 'files' ? tr('文件', 'Files') : tr('变更', 'Changes')} · ${path.basename(root)}`, { bold: true, color: 'ide', key: 'head' }, () => host.focus()), row(root, { dimColor: true, key: 'root' }, () => beginEdit('root'))];
     if (edit !== null) {
       children.push(row(tr(edit === 'root' ? '项目路径（会话内）' : '提交/ref', edit === 'root' ? 'Project path (session)' : 'Commit/ref'), { bold: true, key: 'edit-label' }));
       children.push(row(`${draft}▏`, { inverse: true, key: 'draft' }));
@@ -215,10 +274,10 @@ function componentFor(app, kind) {
     if (kind === 'changes') {
       const names = lang === 'en' ? ['Working', 'Staged', 'Commit'] : ['工作区', '暂存', '提交'];
       children.push(h(ui.Box, { key: 'tabs', height: 1 }, MODES.map((value, i) => h(ui.Box, { key: value, onClick: () => { setMode(value); setFocus('list'); } }, line(`${value === mode ? '[' : ' '}${names[i]}${value === mode ? ']' : ' '} `, { inverse: value === mode })))));
-    } else children.push(row(`/${dir}`, { key: 'directory', color: 'subtle' }));
+    } else if (!guide || !currentPreview) children.push(row(guide ? link.relative : `/${dir}`, { key: 'directory', color: 'subtle' }));
     if (error) children.push(row(error, { color: 'error', key: 'error' }));
     else if (listLoading || previewLoading) children.push(row(tr('读取中…', 'Loading…'), { key: 'loading', dimColor: true }));
-    else children.push(row(`${notice ? notice + ' · ' : ''}${activeItems.length} ${tr('项', 'items')}${kind === 'changes' && mode === 'commit' ? ' · ' + ref.slice(0, 10) : ''}`, { key: 'summary', dimColor: true }));
+    else if (!guide) children.push(row(`${notice ? notice + ' · ' : ''}${activeItems.length} ${tr('项', 'items')}${kind === 'changes' && mode === 'commit' ? ' · ' + ref.slice(0, 10) : ''}`, { key: 'summary', dimColor: true }));
     const start = clamp(selected - Math.floor(listRows / 2), 0, activeItems.length - listRows);
     const rows = [];
     for (let i = start; i < Math.min(activeItems.length, start + listRows); i += 1) {
@@ -226,29 +285,36 @@ function componentFor(app, kind) {
       rows.push(row(`${marker} ${kind === 'files' ? item.directory ? '+ ' : '  ' : `${item.status} `}${item.displayName || item.displayPath || sanitizeDisplay(item.relative)}`, { key: `item:${item.relative}`, inverse: i === selected && focus === 'list' }, () => { setSelected(i); setFocus('list'); void inspect(item, false); }));
     }
     if (!activeItems.length && !listLoading && !error) rows.push(row(kind === 'changes' ? tr('无变更；m切模式，c指定提交', 'No changes; m mode, c commit') : tr('目录为空或已过滤', 'Empty or filtered directory'), { key: 'empty', dimColor: true }));
-    children.push(h(ui.Box, { key: 'list', flexDirection: 'column', height: listRows, onClick: () => setFocus('list'), onWheel: e => { setFocus('list'); lanes.current.preview.cancel(); setPreviewLoading(false); setPreview(null); setOffset(0); setSelected(v => clamp(v + (e.deltaY > 0 ? 1 : -1), 0, activeItems.length - 1)); } }, rows));
-    const title = currentPreview ? `${focus === 'text' ? '› ' : ''}${sanitizeDisplay(currentPreview.relative)}${currentPreview.truncated ? tr(' [截断]', ' [truncated]') : ''}` : tr('Enter预览 · p切正文焦点', 'Enter preview · p text focus');
-    children.push(row(title, { key: 'preview-title', bold: true, color: 'ide' }, () => setFocus('text')));
+    if (!guide) children.push(h(ui.Box, { key: 'list', flexDirection: 'column', height: listRows, onClick: () => setFocus('list'), onWheel: e => { setFocus('list'); lanes.current.preview.cancel(); setPreviewLoading(false); setPreview(null); setOffset(0); setSelected(v => clamp(v + (e.deltaY > 0 ? 1 : -1), 0, activeItems.length - 1)); } }, rows));
+    const targetLine = currentPreview?.line;
+    const location = !targetLine ? '' : targetLine > textLines.length
+      ? `L${targetLine} ${tr('超出预览', 'outside preview')} · ` : `L${targetLine} · `;
+    const title = currentPreview ? `${focus === 'text' ? '› ' : ''}${location}${sanitizeDisplay(currentPreview.relative)}${currentPreview.truncated ? tr(' [截断]', ' [truncated]') : ''}` : tr('Enter预览 · p切正文焦点', 'Enter preview · p text focus');
+    if (!guide || currentPreview) children.push(row(title, { key: 'preview-title', bold: true, color: 'ide' }, () => setFocus('text')));
     const shown = [];
     if (currentPreview?.binary) shown.push(row(tr('二进制文件不作文本预览', 'Binary file: no text preview'), { key: 'binary', dimColor: true }));
     else if (currentPreview) {
       if (!currentPreview.text) shown.push(row(tr('无可显示内容', 'No displayable content'), { key: 'no-text', dimColor: true }));
       else for (let i = offset; i < Math.min(textLines.length, offset + textRows); i += 1) {
         const rawLine = textLines[i]; const color = kind === 'changes' ? rawLine.startsWith('+') && !rawLine.startsWith('+++') ? 'diffAddedWord' : rawLine.startsWith('-') && !rawLine.startsWith('---') ? 'diffRemovedWord' : undefined : undefined;
-        shown.push(row(`${kind === 'files' ? `${i + 1} ` : ''}${rawLine}`, { key: `line:${i}`, color }));
+        shown.push(row(`${kind === 'files' ? `${i + 1} ` : ''}${rawLine}`, { key: `line:${i}`, color, bold: i + 1 === targetLine }));
       }
     }
     children.push(h(ui.Box, { key: 'preview', flexDirection: 'column', height: textRows, onClick: () => setFocus('text'), onWheel: e => { setFocus('text'); setOffset(v => clamp(v + (e.deltaY > 0 ? 3 : -3), 0, textLines.length - textRows)); } }, shown));
+    if (guide) {
+      children.push(row(tr('b返回 z放大 ↑↓滚动 r刷新', 'b Back z Zoom ↑↓ Scroll r Reload'), { key: 'guide-help', dimColor: true }));
+      return h(ui.Box, { flexDirection: 'column', width, height }, children);
+    }
     children.push(row(tr('↑↓移动 Enter查看 p切焦点', '↑↓ Move Enter View p Focus'), { key: 'help1', dimColor: true }));
     children.push(row(kind === 'files' ? tr('g项目 r刷新 o打开 b返回', 'g Root r Refresh o Open b Up') : tr('g项目 m模式 c提交 t历史 o打开', 'g Root m Mode c Ref t Log o Open'), { key: 'help2', dimColor: true }));
     return h(ui.Box, { flexDirection: 'column', width, height }, children);
-  };
+  }
 }
 
 export function apply(ctx, config = {}) {
   const app = createApplication(config);
   const panels = [
-    { apiVersion: 1, id: 'files', title: 'Files', icon: 'F', minColumns: 28, order: 80, component: componentFor(app, 'files') },
+    { apiVersion: 1, id: 'files', title: 'Files', icon: 'F', minColumns: 28, order: 80, component: componentFor(app, 'files'), onFileLink: app.onFileLink },
     { apiVersion: 1, id: 'changes', title: 'Changes', icon: 'G', minColumns: 28, order: 81, component: componentFor(app, 'changes') },
   ];
   const cleanups = [];

@@ -17,6 +17,7 @@
     "index.mjs",
     "backend.mjs",
     "request-state.mjs",
+    "patch-tui.mjs",
     "dsh-plugin.json",
     "cordis.patch.yml",
     "locale",
